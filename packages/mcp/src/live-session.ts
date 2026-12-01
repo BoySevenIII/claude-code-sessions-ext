@@ -25,7 +25,7 @@ function checkSession(sessionName: string): void {
  * Run tmux. `socket` (a tmux server socket path) targets a non-default server,
  * e.g. a session started with `tmux -L <name>`; omitted → the default server.
  */
-export async function tmux(args: string[], input?: string, socket?: string): Promise<string> {
+export async function tmux(args: string[], input?: string, socket?: string, maxOutput = 64_000): Promise<string> {
   return new Promise((resolve, reject) => {
     const child = spawn('tmux', socket ? ['-S', socket, ...args] : args, { stdio: ['pipe', 'pipe', 'pipe'] })
     let output = ''
@@ -43,7 +43,10 @@ export async function tmux(args: string[], input?: string, socket?: string): Pro
     }, 10_000)
     child.stdout.setEncoding('utf8').on('data', (part: string) => {
       output += part
-      if (output.length > 64_000) child.kill()
+      if (output.length > maxOutput) {
+        child.kill()
+        fail(new Error('tmux output is too large'))
+      }
     })
     child.stderr.setEncoding('utf8').on('data', (part: string) => {
       error += part

@@ -15,7 +15,9 @@ required. The original session-management tools remain available.
    Only a session with status `idle` can receive input; a busy session or one
    waiting for a question or permission dialog is rejected.
 3. The bridge follows the Claude process PID through `/proc` to its tmux pane,
-   with Claude's session registry as a fallback. This is Claude Code's
+   with Claude's session registry as a fallback. A session may run on its own
+   tmux server (`tmux -L <name>`): the bridge reads `TMUX` from the Claude
+   process environment and sends every tmux call to that server only. This is Claude Code's
    **internal** terminal delivery path. The user's own tmux session name is
    never part of the request.
 4. Immediately before delivery it checks the UUID, PID, idle status, and pane
@@ -25,6 +27,20 @@ required. The original session-management tools remain available.
    assistant turns from that session's Claude Code JSONL transcript. Save its
    `next_offset` and pass it as `after_offset` on the next read to collect
    new turns while Claude works.
+6. `read_claude_session_screen({session_id, scrollback_lines})` is a
+   **read-only** view of the session's terminal: the visible screen, or the
+   screen plus the last `scrollback_lines` (0–2000) lines of history. It
+   resolves the pane by UUID exactly like step 3, works for a busy session too,
+   and only ever calls `tmux list-panes` and `tmux capture-pane` — it never
+   sends keys, pastes, or resizes. Use it to see what the transcript does not
+   show: a permission dialog, a question, progress, or the session's final
+   answer as the operator sees it. Output is plain text (no colour codes),
+   capped at the last 200 000 characters (`truncated: true` when cut).
+   `history_lines` and `alternate_screen` tell how much history tmux holds.
+   Claude Code itself draws on the terminal's alternate screen, where tmux keeps
+   **no** scrollback (`alternate_screen: true`, `history_lines: 0`): for a
+   Claude session the screen is what you get, and `read_live_conversation` is
+   its history. Scrollback is useful for panes with ordinary output.
 
 The bridge filters messages to a single line with a 16 KiB limit. Transcript
 reading accepts a project folder name and UUID rather than an arbitrary path;
@@ -76,6 +92,7 @@ example, conceptually:
 list_active_claude_sessions()
 send_to_claude_session({session_id: "<current-session-uuid>", message: "Hello, can you hear me?"})
 read_live_conversation({project_name: "-home-claude-user-llamatar", session_id: "<current-session-uuid>"})
+read_claude_session_screen({session_id: "<current-session-uuid>", scrollback_lines: 200})
 ```
 
 Continue reading with `after_offset` set to the previous `next_offset`.
