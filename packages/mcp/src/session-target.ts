@@ -51,6 +51,26 @@ async function ancestorPids(pid: number): Promise<Set<number>> {
   return chain
 }
 
+/**
+ * The tmux server socket a process runs under, from `TMUX` in its environment
+ * (`<socket path>,<server pid>,<session index>`). Walks up the process chain,
+ * nearest first. undefined → no tmux in the environment: use the default server.
+ */
+async function tmuxSocketOf(chain: Set<number>): Promise<string | undefined> {
+  for (const pid of chain) {
+    try {
+      const env = (await readFile(`/proc/${pid}/environ`)).toString('utf8').split('\0')
+      const value = env.find((item) => item.startsWith('TMUX='))?.slice('TMUX='.length)
+      const parts = value ? value.split(',') : []
+      if (parts.length >= 3) {
+        const socket = parts.slice(0, -2).join(',')
+        if (socket.startsWith('/')) return socket
+      }
+    } catch { /* Process gone or unreadable: try its parent. */ }
+  }
+  return undefined
+}
+
 export async function listActiveClaudeSessions() {
   return (await agentsJson()).filter((a) => a.kind === 'interactive' && UUID.test(a.sessionId || '') && Number.isSafeInteger(a.pid) && a.pid! > 1)
     .map((a) => ({ session_id: a.sessionId!, pid: a.pid!, status: a.status, waiting_for: a.waitingFor, name: a.name, cwd: a.cwd }))
@@ -64,7 +84,9 @@ export async function sendToSessionId(sessionId: string, message: string) {
   if (agent.status !== 'idle') throw new Error(`Claude is ${agent.status || 'in an unknown state'}; sending could answer a dialog or interrupt work`)
   const chain = await ancestorPids(agent.pid)
   if (!chain.has(agent.pid)) throw new Error('Claude process has exited')
-  const rows = await tmux(['list-panes', '-a', '-F', '#{pane_pid}\t#{pane_id}\t#{session_name}\t#{pane_current_command}\t#{pane_dead}'])
+  // A session may run on its own tmux server (`tmux -L <name>`); look only there.
+  const socket = await tmuxSocketOf(chain)
+  const rows = await tmux(['list-panes', '-a', '-F', '#{pane_pid}\t#{pane_id}\t#{session_name}\t#{pane_current_command}\t#{pane_dead}'], undefined, socket)
   const panes = rows.split('\n').filter(Boolean).map((line) => {
     const [panePid, paneId, name, command, dead] = line.split('\t')
     return { panePid: Number(panePid), paneId, name, command, dead }
@@ -84,8 +106,8 @@ export async function sendToSessionId(sessionId: string, message: string) {
   if (!current || current.pid !== agent.pid || current.status !== 'idle') {
     throw new Error('Claude session changed state while resolving its pane')
   }
-  const liveRows = await tmux(['list-panes', '-a', '-F', '#{pane_id}\t#{pane_dead}'])
+  const liveRows = await tmux(['list-panes', '-a', '-F', '#{pane_id}\t#{pane_dead}'], undefined, socket)
   if (!liveRows.split('\n').includes(`${pane.paneId}\t0`)) throw new Error('Claude pane disappeared before delivery')
-  await pasteToPane(pane.paneId, message)
+  await pasteToPane(pane.paneId, message, socket)
   return { sent: true as const, session_id: sessionId, pid: agent.pid }
 }

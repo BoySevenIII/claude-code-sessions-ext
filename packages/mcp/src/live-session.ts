@@ -21,9 +21,13 @@ function checkSession(sessionName: string): void {
   }
 }
 
-export async function tmux(args: string[], input?: string): Promise<string> {
+/**
+ * Run tmux. `socket` (a tmux server socket path) targets a non-default server,
+ * e.g. a session started with `tmux -L <name>`; omitted → the default server.
+ */
+export async function tmux(args: string[], input?: string, socket?: string): Promise<string> {
   return new Promise((resolve, reject) => {
-    const child = spawn('tmux', args, { stdio: ['pipe', 'pipe', 'pipe'] })
+    const child = spawn('tmux', socket ? ['-S', socket, ...args] : args, { stdio: ['pipe', 'pipe', 'pipe'] })
     let output = ''
     let error = ''
     let done = false
@@ -95,15 +99,15 @@ function validatePaneMessage(paneId: string, message: string): void {
   }
 }
 
-export async function pasteToPane(paneId: string, message: string): Promise<{ sent: true; pane_id: string }> {
+export async function pasteToPane(paneId: string, message: string, socket?: string): Promise<{ sent: true; pane_id: string }> {
   validatePaneMessage(paneId, message)
   const buffer = `claude_bridge_${randomUUID().replaceAll('-', '')}`
-  await tmux(['load-buffer', '-b', buffer, '-'], message)
+  await tmux(['load-buffer', '-b', buffer, '-'], message, socket)
   try {
-    await tmux(['paste-buffer', '-d', '-p', '-b', buffer, '-t', paneId])
-    await tmux(['send-keys', '-t', paneId, 'Enter'])
+    await tmux(['paste-buffer', '-d', '-p', '-b', buffer, '-t', paneId], undefined, socket)
+    await tmux(['send-keys', '-t', paneId, 'Enter'], undefined, socket)
   } finally {
-    await tmux(['delete-buffer', '-b', buffer]).catch(() => undefined)
+    await tmux(['delete-buffer', '-b', buffer], undefined, socket).catch(() => undefined)
   }
   return { sent: true, pane_id: paneId }
 }

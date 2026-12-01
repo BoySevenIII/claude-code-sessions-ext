@@ -3,6 +3,7 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
+import { spawn } from 'node:child_process'
 import { sendToSessionId } from './session-target.ts'
 
 const ID = '05930aa2-8088-4e85-bda6-60331be32be2'
@@ -19,6 +20,7 @@ test('UUID selects the live process pane; a waiting dialog blocks input', async 
 printf '[{"sessionId":"${ID}","pid":%s,"kind":"interactive","status":"%s"}]\\n' "$BRIDGE_TEST_PID" "$BRIDGE_TEST_STATUS"
 `, { mode: 0o755 })
     await writeFile(join(dir, 'tmux'), `#!/bin/sh
+if [ "$1" = -S ]; then shift 2; fi
 case "$1" in
   list-panes)
     case "$*" in
@@ -41,6 +43,64 @@ esac
   } finally {
     process.env.PATH = oldPath
     for (const [key, old] of [['CLAUDE_BIN', oldBinary], ['TMUX_MCP_ALLOWED_SESSIONS', oldAllowed], ['BRIDGE_TEST_PID', oldPid], ['BRIDGE_TEST_STATUS', oldStatus]]) {
+      if (old === undefined) delete process.env[key]
+      else process.env[key] = old
+    }
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('a session on its own tmux server (tmux -L) is reached through that server only', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'session-target-sock-'))
+  const socket = join(dir, 'own server')  // a space in the path must survive
+  const oldPath = process.env.PATH
+  const oldBinary = process.env.CLAUDE_BIN
+  const oldPid = process.env.BRIDGE_TEST_PID
+  const oldStatus = process.env.BRIDGE_TEST_STATUS
+  // Stand-in for the Claude process: its environment carries TMUX of the own server.
+  const child = spawn('sleep', ['30'], { env: { ...process.env, TMUX: `${socket},4242,0` }, stdio: 'ignore' })
+  try {
+    await writeFile(join(dir, 'claude'), `#!/bin/sh
+printf '[{"sessionId":"${ID}","pid":%s,"kind":"interactive","status":"%s"}]\\n' "$BRIDGE_TEST_PID" "$BRIDGE_TEST_STATUS"
+`, { mode: 0o755 })
+    // The own server knows pane %0 of the child; the default server has another %0 (someone else's).
+    await writeFile(join(dir, 'tmux'), `#!/bin/sh
+server=default
+if [ "$1" = -S ]; then
+  [ "$2" = '${socket}' ] && server=own || server=wrong
+  shift 2
+fi
+echo "$server $1" >> '${dir}/calls'
+case "$server:$1" in
+  own:list-panes)
+    case "$*" in
+      *pane_pid*) printf '%s\\t%%0\\tlongworm\\tclaude\\t0\\n' "$BRIDGE_TEST_PID" ;;
+      *) printf '%%0\\t0\\n' ;;
+    esac ;;
+  own:load-buffer) cat > '${dir}/delivered' ;;
+  default:list-panes)
+    case "$*" in
+      *pane_pid*) printf '1\\t%%0\\tother\\tclaude\\t0\\n' ;;
+      *) printf '%%0\\t0\\n' ;;
+    esac ;;
+  default:load-buffer) cat > '${dir}/wrong-delivery' ;;
+esac
+`, { mode: 0o755 })
+    process.env.PATH = `${dir}:${oldPath}`
+    process.env.CLAUDE_BIN = join(dir, 'claude')
+    process.env.BRIDGE_TEST_PID = String(child.pid)
+    process.env.BRIDGE_TEST_STATUS = 'idle'
+    const sent = await sendToSessionId(ID, 'Hello longworm')
+    assert.deepEqual(sent, { sent: true, session_id: ID, pid: child.pid })
+    assert.equal(await readFile(join(dir, 'delivered'), 'utf8'), 'Hello longworm')
+    const calls = (await readFile(join(dir, 'calls'), 'utf8')).trim().split('\n')
+    assert.ok(calls.length >= 5)
+    assert.deepEqual(calls.filter((line) => !line.startsWith('own ')), [], 'every tmux call goes to the own server')
+    await assert.rejects(readFile(join(dir, 'wrong-delivery'), 'utf8'), /ENOENT/)
+  } finally {
+    child.kill()
+    process.env.PATH = oldPath
+    for (const [key, old] of [['CLAUDE_BIN', oldBinary], ['BRIDGE_TEST_PID', oldPid], ['BRIDGE_TEST_STATUS', oldStatus]]) {
       if (old === undefined) delete process.env[key]
       else process.env[key] = old
     }
