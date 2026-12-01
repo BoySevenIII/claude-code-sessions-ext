@@ -76,20 +76,27 @@ export async function listActiveClaudeSessions() {
     .map((a) => ({ session_id: a.sessionId!, pid: a.pid!, status: a.status, waiting_for: a.waitingFor, name: a.name, cwd: a.cwd }))
 }
 
-export async function sendToSessionId(sessionId: string, message: string) {
+/** A live Claude session resolved to its tmux pane on its own tmux server. */
+interface ResolvedPane { pid: number; paneId: string; socket?: string; historyLines: number; alternateScreen: boolean }
+
+/**
+ * Find the tmux pane of a live Claude session by UUID — no pane ID from the caller.
+ * The session may run on its own tmux server (`tmux -L <name>`); every lookup goes
+ * to that server only. `requireIdle` guards input; reading does not need it.
+ */
+async function resolveSessionPane(sessionId: string, requireIdle: boolean): Promise<ResolvedPane> {
   if (!UUID.test(sessionId)) throw new Error('Invalid Claude Session ID')
   const agents = await listActiveClaudeSessions()
   const agent = agents.find((item) => item.session_id === sessionId)
   if (!agent) throw new Error('Claude session is not active; refresh the session list after /clear')
-  if (agent.status !== 'idle') throw new Error(`Claude is ${agent.status || 'in an unknown state'}; sending could answer a dialog or interrupt work`)
+  if (requireIdle && agent.status !== 'idle') throw new Error(`Claude is ${agent.status || 'in an unknown state'}; sending could answer a dialog or interrupt work`)
   const chain = await ancestorPids(agent.pid)
   if (!chain.has(agent.pid)) throw new Error('Claude process has exited')
-  // A session may run on its own tmux server (`tmux -L <name>`); look only there.
   const socket = await tmuxSocketOf(chain)
-  const rows = await tmux(['list-panes', '-a', '-F', '#{pane_pid}\t#{pane_id}\t#{session_name}\t#{pane_current_command}\t#{pane_dead}'], undefined, socket)
+  const rows = await tmux(['list-panes', '-a', '-F', '#{pane_pid}\t#{pane_id}\t#{session_name}\t#{pane_current_command}\t#{pane_dead}\t#{history_size}\t#{alternate_on}'], undefined, socket)
   const panes = rows.split('\n').filter(Boolean).map((line) => {
-    const [panePid, paneId, name, command, dead] = line.split('\t')
-    return { panePid: Number(panePid), paneId, name, command, dead }
+    const [panePid, paneId, name, command, dead, history, alternate] = line.split('\t')
+    return { panePid: Number(panePid), paneId, name, command, dead, history: Number(history) || 0, alternate: alternate === '1' }
   })
   let pane = panes.find((item) => chain.has(item.panePid) && item.dead === '0')
   if (!pane) {
@@ -101,13 +108,46 @@ export async function sendToSessionId(sessionId: string, message: string) {
     } catch { /* No native registry entry */ }
   }
   if (!pane) throw new Error('Active Claude process has no matching tmux pane')
+  return { pid: agent.pid, paneId: pane.paneId, socket, historyLines: pane.history, alternateScreen: pane.alternate }
+}
+
+export async function sendToSessionId(sessionId: string, message: string) {
+  const { pid, paneId, socket } = await resolveSessionPane(sessionId, true)
   // Re-check the agent and pane before paste; the caller never supplies a pane.
   const current = (await listActiveClaudeSessions()).find((item) => item.session_id === sessionId)
-  if (!current || current.pid !== agent.pid || current.status !== 'idle') {
+  if (!current || current.pid !== pid || current.status !== 'idle') {
     throw new Error('Claude session changed state while resolving its pane')
   }
   const liveRows = await tmux(['list-panes', '-a', '-F', '#{pane_id}\t#{pane_dead}'], undefined, socket)
-  if (!liveRows.split('\n').includes(`${pane.paneId}\t0`)) throw new Error('Claude pane disappeared before delivery')
-  await pasteToPane(pane.paneId, message, socket)
-  return { sent: true as const, session_id: sessionId, pid: agent.pid }
+  if (!liveRows.split('\n').includes(`${paneId}\t0`)) throw new Error('Claude pane disappeared before delivery')
+  await pasteToPane(paneId, message, socket)
+  return { sent: true as const, session_id: sessionId, pid }
+}
+
+export const MAX_SCROLLBACK = 2_000
+/** Upper bound of text returned to the caller; the tail is kept. */
+const MAX_SCREEN_CHARS = 200_000
+
+/**
+ * Read-only view of a live Claude session's terminal by UUID: the visible screen,
+ * or the screen plus the last `scrollbackLines` lines of history. Only
+ * `list-panes` and `capture-pane` reach tmux — no keys, no buffers, no resize.
+ */
+export async function readSessionScreen(sessionId: string, scrollbackLines = 0) {
+  if (!Number.isSafeInteger(scrollbackLines) || scrollbackLines < 0 || scrollbackLines > MAX_SCROLLBACK) {
+    throw new Error(`scrollback_lines must be an integer 0..${MAX_SCROLLBACK}`)
+  }
+  const { pid, paneId, socket, historyLines, alternateScreen } = await resolveSessionPane(sessionId, false)
+  // -p: print to stdout; -J: join wrapped lines; no -e: plain text without escapes.
+  const args = ['capture-pane', '-p', '-J', '-t', paneId]
+  if (scrollbackLines > 0) args.push('-S', `-${scrollbackLines}`)
+  const full = (await tmux(args, undefined, socket, 4_000_000)).replace(/\s+$/, '')
+  const truncated = full.length > MAX_SCREEN_CHARS
+  const text = truncated ? full.slice(full.indexOf('\n', full.length - MAX_SCREEN_CHARS) + 1) : full
+  // A full-screen TUI (Claude Code itself) draws on the alternate screen, where tmux
+  // keeps no history: scrollback is then empty by nature — read_live_conversation
+  // is the history for such a session.
+  return { session_id: sessionId, pid, scrollback_lines: scrollbackLines,
+    history_lines: historyLines, alternate_screen: alternateScreen,
+    lines: text ? text.split('\n').length : 0, truncated, text }
 }

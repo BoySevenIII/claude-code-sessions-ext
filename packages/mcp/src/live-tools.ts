@@ -1,7 +1,7 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
 import { z } from 'zod'
 import { listLivePanes, readLiveConversation, sendToLivePane } from './live-session.js'
-import { listActiveClaudeSessions, sendToSessionId } from './session-target.js'
+import { MAX_SCROLLBACK, listActiveClaudeSessions, readSessionScreen, sendToSessionId } from './session-target.js'
 
 const result = (value: unknown) => ({
   content: [{ type: 'text' as const, text: JSON.stringify(value, null, 2) }],
@@ -17,6 +17,13 @@ export function registerLiveTools(server: McpServer): void {
       session_id: z.string().describe('Current Claude Code session UUID from claude agents --json'),
       message: z.string().describe('One-line message for Claude Code'),
     }, async ({ session_id, message }) => result(await sendToSessionId(session_id, message)))
+
+  server.tool('read_claude_session_screen',
+    'Read-only: the current terminal screen of a live Claude Code session by UUID, optionally with the last N scrollback lines. Works for sessions on any tmux server; never sends input.', {
+      session_id: z.string().describe('Current Claude Code session UUID from list_active_claude_sessions'),
+      scrollback_lines: z.number().int().min(0).max(MAX_SCROLLBACK).default(0)
+        .describe(`History lines above the visible screen to include (0 = screen only, max ${MAX_SCROLLBACK})`),
+    }, async ({ session_id, scrollback_lines }) => result(await readSessionScreen(session_id, scrollback_lines)))
 
   server.tool('list_live_panes', 'List panes in an explicitly allowed tmux session', {
     session_name: z.string().describe('tmux session name, e.g. masterplan2-109'),
